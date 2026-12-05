@@ -12,7 +12,7 @@ It is repo-agnostic: you pass `owner/name` and the hosts to look on, nothing is 
 - The archive may have one top-level folder (`MyApp-1.2.3-win-x64/`); it is flattened into the app folder.
 - Release notes: `UpdateInfo.Notes` holds only the "What's new" section (the text after a `What's new` heading, up to the first `---` rule), so the install instructions below the rule are not shown in the app. A body that is only the install instructions gives no notes. The full body is in `UpdateInfo.FullNotes`.
 
-All of mosimo/TerminalClient, R3dMqtt and ScpClient already release this way.
+All of R3dcloud/TerminalClient, Mqtt and ScpClient already release this way.
 
 ## Use it
 
@@ -24,7 +24,7 @@ Reference the `R3d.Updater` package. Every release tag publishes it to the NuGet
   <packageSources>
     <clear />
     <add key="nuget.org" value="https://api.nuget.org/v3/index.json" />
-    <add key="r3dcloud" value="https://git.r3dcloud.net/api/packages/mosimo/nuget/index.json" />
+    <add key="r3dcloud" value="https://git.r3dcloud.net/api/packages/R3dcloud/nuget/index.json" />
   </packageSources>
   <packageSourceMapping>
     <packageSource key="nuget.org">
