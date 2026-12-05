@@ -24,7 +24,7 @@ Reference the `R3d.Updater` package. Every release tag publishes it to the NuGet
   <packageSources>
     <clear />
     <add key="nuget.org" value="https://api.nuget.org/v3/index.json" />
-    <add key="r3dcloud" value="https://git.r3dcloud.net/api/packages/mosimo/nuget/index.json" />
+    <add key="r3dcloud" value="https://git.r3dcloud.net/api/packages/R3dcloud/nuget/index.json" />
   </packageSources>
   <packageSourceMapping>
     <packageSource key="nuget.org">
@@ -89,10 +89,12 @@ Other entry points: `CheckAsync()`, `DownloadAsync(info)`, `Apply()` (no restart
 static readonly UpdaterOptions Updates = new()
 {
     Repository = "R3dcloud/Mqtt",
-    // The GitHub push mirror keeps its old name, so that host sets its own repository.
-    Hosts = [ReleaseHost.Forgejo("https://git.r3dcloud.net", sshPort: 8722), new ReleaseHost { Kind = ReleaseHostKind.GitHub, Repository = "mosimo/R3dMqtt" }],
+    // The R3dcloud apps publish only on git.r3dcloud.net.
+    Hosts = [ReleaseHost.Forgejo("https://git.r3dcloud.net", sshPort: 8722)],
 };
 ```
+
+A host can use a different repository name from the others (for example a mirror under another name): `new ReleaseHost { Kind = ReleaseHostKind.GitHub, Repository = "owner/OtherName" }`.
 
 For each host the transport (below) decides the route: git over SSH (`release-assets` branch), then the host's REST API.
 
