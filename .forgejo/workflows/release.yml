@@ -4,13 +4,17 @@ name: Release
 # GitHub never reads it). Keep the two in step until the repo has moved to git.r3dcloud.net.
 
 # Push a tag like v1.0.1 to build the NuGet package, attach it to a Forgejo release and publish it to the
-# owner's NuGet feed on this server, where the apps get it from (PackageReference R3d.Updater).
+# R3dcloud NuGet feed on this server (public, no login to read), where the apps get it from (PackageReference R3d.Updater).
 on:
   push:
     tags: ["v*"]
 
 permissions:
   contents: write
+
+# The built-in token may not write packages (Forgejo answers 401 reqPackageAccess). The publish step asks for an
+# OpenID Connect token instead, which an Authorized Integration on the server turns into package write access.
+enable-openid-connect: true
 
 jobs:
   release:
@@ -54,15 +58,29 @@ jobs:
           for f in artifacts/*.nupkg; do
             curl -fsS -X POST -H "$AUTH" -F "attachment=@$f" "$API/releases/$ID/assets?name=$(basename "$f")" >/dev/null
           done
-      # The apps restore R3d.Updater from this feed (nuget.config: https://git.r3dcloud.net/api/packages/mosimo/nuget/index.json).
-      # Fixed to mosimo: the repo moved to the R3dcloud org, whose feed cannot be read without a login.
+      # The apps restore R3d.Updater from this feed (nuget.config: https://git.r3dcloud.net/api/packages/R3dcloud/nuget/index.json).
+      # Auth: an OIDC token for this run, with the audience of the Authorized Integration that an R3dcloud owner set up
+      # for this repo with package write access (repo variable NUGET_OIDC_AUDIENCE). No stored token.
       # curl, not `dotnet nuget push`: the runner reaches the server over plain http on the LAN, which NuGet refuses.
       # The publish URL has no trailing slash (".../nuget/" answers 404).
       - name: Publish to the NuGet feed
         env:
-          FORGEJO_TOKEN: ${{ secrets.FORGEJO_TOKEN }}
+          AUDIENCE: ${{ vars.NUGET_OIDC_AUDIENCE }}
         run: |
+          if [ -z "$AUDIENCE" ] || [ -z "$ACTIONS_ID_TOKEN_REQUEST_URL" ]; then
+            echo "::error::No OIDC token: set the repo variable NUGET_OIDC_AUDIENCE to the audience of the Authorized Integration."
+            exit 1
+          fi
+          JWT=$(curl -fsS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$AUDIENCE" | jq -r '.value')
+          echo "::add-mask::$JWT"
           for f in artifacts/*.nupkg; do
-            curl -fsS -X PUT -H "Authorization: token ${FORGEJO_TOKEN}" --upload-file "$f" \
-              "${GITHUB_SERVER_URL}/api/packages/mosimo/nuget"
+            code=$(curl -sS -o resp.txt -w '%{http_code}' -X PUT -H "Authorization: bearer $JWT" --upload-file "$f" \
+              "${GITHUB_SERVER_URL}/api/packages/${GITHUB_REPOSITORY_OWNER}/nuget")
+            body=$(head -c 2000 resp.txt)
+            case "$code" in
+              2??) echo "Published $(basename "$f")" ;;
+              409) echo "$(basename "$f") is already on the feed (HTTP 409): $body" ;;
+              *) echo "::error::Publishing $(basename "$f") failed: HTTP $code: $body"; exit 1 ;;
+            esac
           done
