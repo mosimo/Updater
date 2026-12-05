@@ -8,6 +8,8 @@ on:
     branches: [main]
   pull_request:
 
+enable-openid-connect: true
+
 jobs:
   test:
     strategy:
@@ -38,4 +40,9 @@ jobs:
             --upload-file junk.nupkg "${GITHUB_SERVER_URL}/api/packages/${GITHUB_REPOSITORY_OWNER}/nuget")
           echo "github.token -> HTTP $code: $(head -c 300 resp.txt)"
           echo "OIDC request URL set: ${ACTIONS_ID_TOKEN_REQUEST_URL:+yes}"
+          if [ -n "$ACTIONS_ID_TOKEN_REQUEST_URL" ]; then
+            curl -sS -o jwt.json -w 'OIDC token request -> HTTP %{http_code}\n' -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+              "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=probe"
+            jq -r '.value // empty' jwt.json | cut -d. -f2 | tr '_-' '/+' | base64 -d 2>/dev/null | jq -c '{iss,aud,sub,repository,ref}' || true
+          fi
           exit 1
