@@ -22,3 +22,20 @@ jobs:
           dotnet-version: "10.0.x"
       # The Windows runner has the .NET SDK installed already (setup-dotnet would need admin rights there).
       - run: dotnet test -c Release
+
+  # TEMPORARY (HIVE-3257): may the built-in token write the R3dcloud NuGet feed? Sends a non-package body,
+  # so nothing is published: 401 = no access, 400 = access (body refused). Removed before merge.
+  probe-feed-access:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Probe
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          echo "not a package" > junk.nupkg
+          code=$(curl -sS -o resp.txt -w '%{http_code}' -X PUT -H "Authorization: token ${TOKEN}" \
+            --upload-file junk.nupkg "${GITHUB_SERVER_URL}/api/packages/${GITHUB_REPOSITORY_OWNER}/nuget")
+          echo "github.token -> HTTP $code: $(head -c 300 resp.txt)"
+          echo "OIDC request URL set: ${ACTIONS_ID_TOKEN_REQUEST_URL:+yes}"
+          exit 1
