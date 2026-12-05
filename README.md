@@ -102,6 +102,10 @@ For each host the transport (below) decides the route: git over SSH (`release-as
 
 A `ReleaseHost` can also set its own `Repository`, `GitUrl`, `ApiBaseUrl` and `Token`.
 
+**A repo that moved** (for example from `mosimo/` to the `R3dcloud` org): Forgejo and GitHub answer the old path with a redirect. The updater follows it and keeps the token while the redirect stays on the same server (before 1.2.0 the token was dropped, so a private repo looked like "no release"), and logs "… moved to …". Set the new path anyway, per host when the hosts differ: `new ReleaseHost { Kind = ReleaseHostKind.Forgejo, Url = "https://git.r3dcloud.net", SshPort = 8722, Repository = "R3dcloud/TerminalClient" }`.
+
+**A host that cannot be asked is not "up to date":** when a host fails (no token for a private repo, server down) and the next host has nothing newer, `CheckAsync` throws an `UpdateException` naming the failed host, instead of returning null. A fallback mirror is often behind, so its answer alone does not prove there is no update.
+
 **Changing the hosts without a rebuild:** put a `hosts.json` in the app's state folder (`<local app data>/R3dUpdater/<AppName>/hosts.json`), or in `<local app data>/R3dUpdater/hosts.json` for every app. It replaces the list compiled into the app:
 
 ```json

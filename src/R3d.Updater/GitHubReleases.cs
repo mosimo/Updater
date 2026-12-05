@@ -31,37 +31,54 @@ public sealed class UpdateException(string message, Exception? inner = null) : E
 /// Thin releases REST client for GitHub and Forgejo (whose API is Gitea's: same release JSON under <c>/api/v1</c>).
 /// Works with private repos when given a token.
 /// </summary>
-internal sealed class ReleaseApiClient(HttpClient http, ResolvedHost host, string? token) : IReleaseSource
+internal sealed class ReleaseApiClient(HttpClient http, ResolvedHost host, string? token, Action<string>? log = null) : IReleaseSource
 {
     private readonly Uri _base = new(host.ApiBaseUrl.EndsWith('/') ? host.ApiBaseUrl : host.ApiBaseUrl + "/");
     private readonly string _repo = host.Repository;
     private bool IsForgejo => host.Kind == ReleaseHostKind.Forgejo;
 
-    private HttpRequestMessage Request(Uri uri, string accept)
+    private HttpRequestMessage Request(Uri uri, string accept, bool sendToken)
     {
         var req = new HttpRequestMessage(HttpMethod.Get, uri);
         req.Headers.UserAgent.Add(new ProductInfoHeaderValue("R3d-Updater", "1"));
         req.Headers.Accept.ParseAdd(accept);
         if (!IsForgejo) req.Headers.Add("X-GitHub-Api-Version", "2022-11-28");
-        // Set per request: HttpClient drops it when GitHub redirects the download to its storage host.
-        if (!string.IsNullOrEmpty(token)) req.Headers.Authorization = new AuthenticationHeaderValue(IsForgejo ? "token" : "Bearer", token);
+        if (sendToken && !string.IsNullOrEmpty(token)) req.Headers.Authorization = new AuthenticationHeaderValue(IsForgejo ? "token" : "Bearer", token);
         return req;
     }
 
     private Task<HttpResponseMessage> SendAsync(string relative, string accept, CancellationToken ct) =>
         SendAsync(new Uri(_base, relative), accept, ct);
 
+    /// <summary>How many redirects a request may follow.</summary>
+    private const int MaxRedirects = 5;
+
     private async Task<HttpResponseMessage> SendAsync(Uri uri, string accept, CancellationToken ct)
     {
         HttpResponseMessage resp;
-        try
+        var requested = uri;
+        var sendToken = true;
+        for (var hop = 0; ; hop++)
         {
-            resp = await http.SendAsync(Request(uri, accept), HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+            try
+            {
+                resp = await http.SendAsync(Request(uri, accept, sendToken), HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+            }
+            catch (HttpRequestException ex)
+            {
+                throw new UpdateException($"Could not reach {host.Name}: {ex.Message}", ex);
+            }
+            // Redirects are followed here, not by HttpClient: it drops the token on every redirect, so a repo that moved
+            // (Forgejo answers 301 for the old owner/name) looked like "not found" to a private repo. The token is kept
+            // only while the redirect stays on the same server; storage hosts (GitHub asset downloads) get no token.
+            if (!IsRedirect(resp.StatusCode) || resp.Headers.Location is not { } location || hop >= MaxRedirects) break;
+            var next = location.IsAbsoluteUri ? location : new Uri(uri, location);
+            resp.Dispose();
+            if (sendToken && !SameServer(uri, next)) sendToken = false;
+            uri = next;
         }
-        catch (HttpRequestException ex)
-        {
-            throw new UpdateException($"Could not reach {host.Name}: {ex.Message}", ex);
-        }
+        if (uri != requested && uri.AbsolutePath.Contains("/repos/", StringComparison.Ordinal) && SameServer(requested, uri))
+            log?.Invoke($"{host.Name}: {requested.AbsolutePath} moved to {uri.AbsolutePath}; update the app's Repository setting");
         if (resp.IsSuccessStatusCode) return resp;
 
         var status = resp.StatusCode;
@@ -89,9 +106,12 @@ internal sealed class ReleaseApiClient(HttpClient http, ResolvedHost host, strin
                 using var resp = await SendAsync($"repos/{_repo}/releases/latest", "application/vnd.github+json", ct).ConfigureAwait(false);
                 return await ReadJsonAsync<GitHubRelease>(resp, ct).ConfigureAwait(false);
             }
-            catch (UpdateException ex) when (ex.Message.Contains("returned 404") && !string.IsNullOrEmpty(token))
+            catch (UpdateException ex) when (ex.Message.Contains("returned 404"))
             {
-                return null; // authenticated and still 404: no published release yet
+                // 404 means "no published release yet" only when the repo itself can be seen; otherwise this throws
+                // the repo's own error (not found, private without a token, token cannot read it).
+                using var repo = await SendAsync($"repos/{_repo}", "application/vnd.github+json", ct).ConfigureAwait(false);
+                return null;
             }
         }
 
@@ -103,6 +123,12 @@ internal sealed class ReleaseApiClient(HttpClient http, ResolvedHost host, strin
             .OrderByDescending(r => SemVer.Parse(r.TagName))
             .FirstOrDefault();
     }
+
+    private static bool IsRedirect(HttpStatusCode status) => status is HttpStatusCode.MovedPermanently or HttpStatusCode.Found
+        or HttpStatusCode.SeeOther or HttpStatusCode.TemporaryRedirect or HttpStatusCode.PermanentRedirect;
+
+    private static bool SameServer(Uri a, Uri b) =>
+        a.Scheme == b.Scheme && string.Equals(a.Host, b.Host, StringComparison.OrdinalIgnoreCase) && a.Port == b.Port;
 
     private async Task<T?> ReadJsonAsync<T>(HttpResponseMessage resp, CancellationToken ct)
     {
