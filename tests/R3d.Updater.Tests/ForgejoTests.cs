@@ -155,6 +155,105 @@ public class ForgejoTests : IDisposable
         Assert.Contains("url", ex.Message);
     }
 
+    /// <summary>Answers each request with a function; records the Authorization header of each.</summary>
+    private sealed class Lambda(Func<HttpRequestMessage, HttpResponseMessage?> answer, HttpMessageHandler? next = null) : HttpMessageHandler
+    {
+        public readonly List<(string Path, string Auth)> Seen = [];
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            Seen.Add((request.RequestUri!.AbsolutePath, request.Headers.Authorization?.ToString() ?? ""));
+            var resp = answer(request);
+            if (resp is not null || next is null) return Task.FromResult(resp ?? new HttpResponseMessage(HttpStatusCode.NotFound));
+            return new HttpMessageInvoker(next).SendAsync(request, ct);
+        }
+    }
+
+    private static HttpResponseMessage Redirect(string location, HttpStatusCode code = HttpStatusCode.MovedPermanently)
+    {
+        var r = new HttpResponseMessage(code);
+        r.Headers.Location = new Uri(location, UriKind.RelativeOrAbsolute);
+        return r;
+    }
+
+    /// <summary>A private repo moved from old/App to me/App: Forgejo answers 301, and without the token the new path is 404.</summary>
+    private static Lambda MovedPrivateRepo(FakeForgejo forge) => new(req =>
+    {
+        var path = req.RequestUri!.AbsolutePath;
+        if (path.StartsWith("/api/v1/repos/old/App", StringComparison.Ordinal))
+            return Redirect(path.Replace("/old/App", "/me/App") + req.RequestUri.Query);
+        if (req.Headers.Authorization?.ToString() != "token fj") return new HttpResponseMessage(HttpStatusCode.NotFound);
+        return null;
+    }, forge);
+
+    private static ReleaseHost MovedHost => new() { Kind = ReleaseHostKind.Forgejo, Url = Forge, Repository = "old/App", Token = "fj" };
+
+    [Fact]
+    public async Task MovedPrivateRepoKeepsTheTokenOnTheRedirect()
+    {
+        // The Terminal Client 0.9.7 fault: Repository "mosimo/TerminalClient" after the move to R3dcloud. HttpClient
+        // dropped the token on Forgejo's 301, the private repo then answered 404 and that read as "no release".
+        var forge = new FakeForgejo("v1.3.0", UpdateManagerTests.MakeZip("1.3.0"));
+        var moved = MovedPrivateRepo(forge);
+        var github = new UpdateManagerTests.FakeGitHub("v0.9.0", UpdateManagerTests.MakeZip("0.9.0"));
+        var log = new List<string>();
+        using var m = new UpdateManager(new UpdaterOptions
+        {
+            Repository = "me/App", AppName = "App", CurrentVersion = "1.0.0", InstallDirectory = _install, StateDirectory = _state,
+            Transport = UpdateTransport.GitHubApi, Token = "gh", Hosts = [MovedHost, ReleaseHost.GitHub()], Log = log.Add,
+        }, new HttpClient(new Router(moved, github)));
+
+        var info = await m.CheckAsync();
+        Assert.Equal("1.3.0", info?.Version.ToString());
+        await m.DownloadAsync(info!);
+        Assert.All(moved.Seen, s => Assert.Equal("token fj", s.Auth));
+        Assert.Equal(0, github.Requests);
+        Assert.Contains(log, l => l.Contains("/repos/old/App/releases/latest moved to /api/v1/repos/me/App/releases/latest"));
+    }
+
+    [Fact]
+    public async Task RedirectToAnotherServerGetsNoToken()
+    {
+        var zip = UpdateManagerTests.MakeZip("1.3.0");
+        var forge = new FakeForgejo("v1.3.0", zip);
+        var withStorage = new Lambda(req => req.RequestUri!.AbsolutePath.EndsWith(".zip")
+            ? Redirect("https://storage.test/blob/app.zip", HttpStatusCode.Found) : null, forge);
+        var storage = new Lambda(_ => new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(zip) });
+        using var m = Manager(new Router(withStorage, storage));
+
+        var info = await m.CheckAsync();
+        await m.DownloadAsync(info!);
+        Assert.Equal([("/blob/app.zip", "")], storage.Seen);
+        Assert.All(withStorage.Seen, s => Assert.Equal("token fj", s.Auth));
+    }
+
+    [Fact]
+    public async Task UnreadableForgejoIsNotReportedAsUpToDate()
+    {
+        // No Forgejo token for a private repo, and the GitHub mirror's releases are behind: an error, not "up to date".
+        var forge = new FakeForgejo("v1.3.0", UpdateManagerTests.MakeZip("1.3.0"));
+        var github = new UpdateManagerTests.FakeGitHub("v0.9.0", UpdateManagerTests.MakeZip("0.9.0"));
+        using var m = Manager(new Router(MovedPrivateRepo(forge), github),
+            [new ReleaseHost { Kind = ReleaseHostKind.Forgejo, Url = Forge, Repository = "old/App", Token = "wrong" }, ReleaseHost.GitHub()]);
+
+        var ex = await Assert.ThrowsAsync<UpdateException>(() => m.CheckAsync());
+        Assert.Contains("Could not check forge.test", ex.Message);
+        Assert.Contains("returned 404", ex.Message);
+        Assert.Contains("0.9.0", ex.Message);
+    }
+
+    [Fact]
+    public async Task ForgejoRepoWithoutReleasesFallsBackQuietly()
+    {
+        var empty = new Lambda(req => req.RequestUri!.AbsolutePath == "/api/v1/repos/me/App"
+            ? new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("{}") }
+            : new HttpResponseMessage(HttpStatusCode.NotFound));
+        var github = new UpdateManagerTests.FakeGitHub("v1.0.0", UpdateManagerTests.MakeZip("1.0.0"));
+        using var m = Manager(new Router(empty, github));
+        Assert.Null(await m.CheckAsync()); // up to date with GitHub, and Forgejo answered: no error
+        Assert.Equal(1, github.Requests);
+    }
+
     [Fact]
     public void ForgejoDefaults()
     {

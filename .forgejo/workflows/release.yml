@@ -35,22 +35,27 @@ jobs:
       - run: dotnet test -c Release
       - name: Pack
         run: dotnet pack src/R3d.Updater -c Release -p:Version="${GITHUB_REF_NAME#v}" -o artifacts
-      # Forgejo has no gh CLI: create the release through its API (notes: the annotated tag's message after its title line).
-      - name: Create release
+      # Hive publishes the release (with its notes) first, and that makes the tag: attach the package to that
+      # release. A tag pushed without a release (the old way) still gets one, with the tag's message as notes.
+      - name: Attach to the release
         env:
           FORGEJO_TOKEN: ${{ secrets.FORGEJO_TOKEN }}
         run: |
           API="${GITHUB_SERVER_URL}/api/v1/repos/${GITHUB_REPOSITORY}"
           AUTH="Authorization: token ${FORGEJO_TOKEN}"
-          git fetch --force origin "refs/tags/$GITHUB_REF_NAME:refs/tags/$GITHUB_REF_NAME"
-          ID=$(jq -n --arg tag "$GITHUB_REF_NAME" --arg name "R3d.Updater ${GITHUB_REF_NAME#v}" \
-                --arg body "$(git tag -l --format='%(contents:body)' "$GITHUB_REF_NAME")" \
-              '{tag_name:$tag, name:$name, body:$body, draft:false, prerelease:($tag|contains("-"))}' \
-            | curl -fsS -X POST -H "$AUTH" -H "Content-Type: application/json" -d @- "$API/releases" | jq -r .id)
+          ID=$(curl -sS -H "$AUTH" "$API/releases/tags/$GITHUB_REF_NAME" | jq -r '.id // empty')
+          if [ -z "$ID" ]; then
+            git fetch --force origin "refs/tags/$GITHUB_REF_NAME:refs/tags/$GITHUB_REF_NAME"
+            ID=$(jq -n --arg tag "$GITHUB_REF_NAME" --arg name "R3d.Updater ${GITHUB_REF_NAME#v}" \
+                  --arg body "$(git tag -l --format='%(contents:body)' "$GITHUB_REF_NAME")" \
+                '{tag_name:$tag, name:$name, body:$body, draft:false, prerelease:($tag|contains("-"))}' \
+              | curl -fsS -X POST -H "$AUTH" -H "Content-Type: application/json" -d @- "$API/releases" | jq -r .id)
+          fi
           for f in artifacts/*.nupkg; do
             curl -fsS -X POST -H "$AUTH" -F "attachment=@$f" "$API/releases/$ID/assets?name=$(basename "$f")" >/dev/null
           done
       # The apps restore R3d.Updater from this feed (nuget.config: https://git.r3dcloud.net/api/packages/mosimo/nuget/index.json).
+      # Fixed to mosimo: the repo moved to the R3dcloud org, whose feed cannot be read without a login.
       # curl, not `dotnet nuget push`: the runner reaches the server over plain http on the LAN, which NuGet refuses.
       # The publish URL has no trailing slash (".../nuget/" answers 404).
       - name: Publish to the NuGet feed
@@ -59,5 +64,5 @@ jobs:
         run: |
           for f in artifacts/*.nupkg; do
             curl -fsS -X PUT -H "Authorization: token ${FORGEJO_TOKEN}" --upload-file "$f" \
-              "${GITHUB_SERVER_URL}/api/packages/${GITHUB_REPOSITORY_OWNER}/nuget"
+              "${GITHUB_SERVER_URL}/api/packages/mosimo/nuget"
           done

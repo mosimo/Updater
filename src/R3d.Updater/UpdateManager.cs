@@ -67,7 +67,8 @@ public sealed class UpdateManager : IDisposable
         _paths = new Paths(options);
         CurrentVersion = _paths.CurrentVersion;
         _ownsHttp = httpClient is null;
-        _http = httpClient ?? new HttpClient { Timeout = TimeSpan.FromMinutes(30) };
+        // Redirects are followed by ReleaseApiClient, which keeps the token on same-server redirects (a moved repo).
+        _http = httpClient ?? new HttpClient(new SocketsHttpHandler { AllowAutoRedirect = false }) { Timeout = TimeSpan.FromMinutes(30) };
     }
 
     /// <summary>The version of the running app, as used for comparisons.</summary>
@@ -200,16 +201,21 @@ public sealed class UpdateManager : IDisposable
         await _gate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            var (source, release) = await FetchLatestAsync(ct).ConfigureAwait(false);
-            if (source is null || release is null || release.Draft) return null;
-            if (!SemVer.TryParse(release.TagName, out var version))
+            var (source, release, failures) = await FetchLatestAsync(ct).ConfigureAwait(false);
+            SemVer? version = null;
+            if (source is not null && release is not null && !release.Draft && !SemVer.TryParse(release.TagName, out version))
                 throw new UpdateException($"Release tag '{release.TagName}' is not a version number.");
-            if (!_options.IncludePrereleases && version.IsPrerelease) return null;
+            if (version is not null && !_options.IncludePrereleases && version.IsPrerelease) version = null;
 
             var state = State.Load(_paths);
-            if (version <= CurrentVersion || version.ToString() == state.LastInstalled)
+            if (version is null || release is null || source is null || version <= CurrentVersion || version.ToString() == state.LastInstalled)
             {
-                Log($"Up to date ({CurrentVersion}; latest release {version})");
+                // A host that could not be asked may have the newer release (a fallback mirror is often behind):
+                // say so instead of "up to date".
+                if (failures.Count > 0)
+                    throw new UpdateException(string.Join(" ", failures.Select(f => "Could not check " + f.Message.TrimEnd('.') + "."))
+                        + (version is null ? "" : $" The newest release found elsewhere is {version}."), failures[^1].InnerException);
+                if (version is not null) Log($"Up to date ({CurrentVersion}; latest release {version})");
                 return null;
             }
 
@@ -355,7 +361,7 @@ public sealed class UpdateManager : IDisposable
             ? await Task.Run(() => TokenResolver.Resolve(host.Token)).ConfigureAwait(false)
             : TokenResolver.ResolveForgejo(host.Token);
         if (token is null) Log($"No {host.Kind} token found; private repositories on {host.Name} will not be reachable through the API");
-        return _sources[key] = new ReleaseApiClient(_http, host, token);
+        return _sources[key] = new ReleaseApiClient(_http, host, token, _options.Log);
     }
 
     private IReleaseSource GitFor(ResolvedHost host)
@@ -369,12 +375,14 @@ public sealed class UpdateManager : IDisposable
 
     /// <summary>
     /// Asks each host in turn for the latest release and stops at the first that has one. Per host, Auto tries git over SSH
-    /// first, then the API. Fails only when no host could be asked at all.
+    /// first, then the API. Fails only when no host could be asked at all; otherwise also returns the hosts that could not
+    /// be asked before the answer was found.
     /// </summary>
-    private async Task<(IReleaseSource? Source, GitHubRelease? Release)> FetchLatestAsync(CancellationToken ct)
+    private async Task<(IReleaseSource? Source, GitHubRelease? Release, List<UpdateException> Failures)> FetchLatestAsync(CancellationToken ct)
     {
         var transport = _options.Transport;
-        var failures = new List<UpdateException>();
+        var failures = new List<UpdateException>();    // one per host that could not be asked at all
+        var allFailures = new List<UpdateException>(); // one per route that failed
         var answered = false;
         foreach (var host in ResolveHosts())
         {
@@ -382,6 +390,7 @@ public sealed class UpdateManager : IDisposable
             if (transport != UpdateTransport.GitHubApi) routes.Add(("git", () => Task.FromResult(GitFor(host))));
             if (transport != UpdateTransport.GitSsh) routes.Add(("API", () => ApiForAsync(host)));
 
+            UpdateException? hostFailure = null;
             foreach (var (route, get) in routes)
             {
                 try
@@ -389,10 +398,11 @@ public sealed class UpdateManager : IDisposable
                     var source = await get().ConfigureAwait(false);
                     var release = await source.GetLatestAsync(_options.IncludePrereleases, ct).ConfigureAwait(false);
                     answered = true;
+                    hostFailure = null;
                     if (release is not null)
                     {
                         Log($"Latest release on {host.Name} ({route}): {release.TagName}");
-                        return (source, release);
+                        return (source, release, failures);
                     }
                     Log($"No release on {host.Name} ({route})");
                     break; // the host answered: its other route would say the same
@@ -400,14 +410,17 @@ public sealed class UpdateManager : IDisposable
                 catch (UpdateException ex)
                 {
                     Log($"{host.Name} ({route}) unavailable: {ex.Message}");
-                    failures.Add(new UpdateException($"{host.Name} ({route}): {ex.Message}", ex));
+                    allFailures.Add(new UpdateException($"{host.Name} ({route}): {ex.Message}", ex));
+                    // Keep the last route's reason (the API's is clearer than "git clone failed").
+                    hostFailure = new UpdateException($"{host.Name}: {ex.Message}", ex);
                 }
             }
+            if (hostFailure is not null) failures.Add(hostFailure);
         }
 
-        if (answered || failures.Count == 0) return (null, null);
-        if (failures.Count == 1) throw (UpdateException)failures[0].InnerException!;
-        throw new UpdateException(string.Join(" ", failures.Select(f => f.Message.TrimEnd('.') + ".")), failures[^1].InnerException);
+        if (answered || allFailures.Count == 0) return (null, null, failures);
+        if (allFailures.Count == 1) throw (UpdateException)allFailures[0].InnerException!;
+        throw new UpdateException(string.Join(" ", allFailures.Select(f => f.Message.TrimEnd('.') + ".")), allFailures[^1].InnerException);
     }
 
     private async Task VerifyChecksumAsync(IReleaseSource gh, UpdateInfo update, string file, CancellationToken ct)
