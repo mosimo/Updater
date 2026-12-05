@@ -12,7 +12,7 @@ It is repo-agnostic: you pass `owner/name` and the hosts to look on, nothing is 
 - The archive may have one top-level folder (`MyApp-1.2.3-win-x64/`); it is flattened into the app folder.
 - Release notes: `UpdateInfo.Notes` holds only the "What's new" section (the text after a `What's new` heading, up to the first `---` rule), so the install instructions below the rule are not shown in the app. A body that is only the install instructions gives no notes. The full body is in `UpdateInfo.FullNotes`.
 
-All of R3dcloud/TerminalClient, Mqtt and ScpClient already release this way.
+All the R3dcloud apps (TerminalClient, Mqtt, ScpClient and the rest) already release this way.
 
 ## Use it
 
@@ -50,7 +50,7 @@ static class Program
 {
     static readonly UpdaterOptions Updates = new()
     {
-        Repository = "mosimo/R3dMqtt",
+        Repository = "R3dcloud/Mqtt",
         // Avalonia: shut down gracefully instead of Environment.Exit
         // ExitAction = () => ((IClassicDesktopStyleApplicationLifetime)Application.Current!.ApplicationLifetime!).Shutdown(),
     };
@@ -88,10 +88,13 @@ Other entry points: `CheckAsync()`, `DownloadAsync(info)`, `Apply()` (no restart
 ```csharp
 static readonly UpdaterOptions Updates = new()
 {
-    Repository = "mosimo/R3dMqtt",
-    Hosts = [ReleaseHost.Forgejo("https://git.r3dcloud.net", sshPort: 8722), ReleaseHost.GitHub()],
+    Repository = "R3dcloud/Mqtt",
+    // The R3dcloud apps publish only on git.r3dcloud.net.
+    Hosts = [ReleaseHost.Forgejo("https://git.r3dcloud.net", sshPort: 8722)],
 };
 ```
+
+A host can use a different repository name from the others (for example a mirror under another name): `new ReleaseHost { Kind = ReleaseHostKind.GitHub, Repository = "owner/OtherName" }`.
 
 For each host the transport (below) decides the route: git over SSH (`release-assets` branch), then the host's REST API.
 

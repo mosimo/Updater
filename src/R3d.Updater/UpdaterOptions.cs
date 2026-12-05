@@ -13,7 +13,7 @@ public enum UpdateTransport
 /// <summary>Everything an app configures to get self-updating. Only <see cref="Repository"/> is required.</summary>
 public sealed class UpdaterOptions
 {
-    /// <summary>Repository as "owner/name", e.g. "mosimo/R3dMqtt". Used on every host unless a <see cref="ReleaseHost"/> sets its own.</summary>
+    /// <summary>Repository as "owner/name", e.g. "R3dcloud/Mqtt". Used on every host unless a <see cref="ReleaseHost"/> sets its own.</summary>
     public required string Repository { get; init; }
 
     /// <summary>

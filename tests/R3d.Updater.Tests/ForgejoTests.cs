@@ -276,4 +276,21 @@ public class ForgejoTests : IDisposable
         Assert.Equal("t", host.Token);
         Assert.Equal("git@github.com:mosimo/ScpClient.git", ResolvedHost.From(ReleaseHost.GitHub(), new UpdaterOptions { Repository = "mosimo/ScpClient" }).GitUrl);
     }
+
+    [Fact]
+    public void EachHostCanUseItsOwnRepository()
+    {
+        // The apps' setup after the move: Forgejo has R3dcloud/Mqtt, the GitHub push mirror kept mosimo/R3dMqtt.
+        var options = new UpdaterOptions
+        {
+            Repository = "R3dcloud/Mqtt",
+            Hosts = [ReleaseHost.Forgejo("https://git.r3dcloud.net", sshPort: 8722), new ReleaseHost { Kind = ReleaseHostKind.GitHub, Repository = "mosimo/R3dMqtt" }],
+        };
+        var forgejo = ResolvedHost.From(options.Hosts[0], options);
+        var github = ResolvedHost.From(options.Hosts[1], options);
+        Assert.Equal("R3dcloud/Mqtt", forgejo.Repository);
+        Assert.Equal("ssh://git@git.r3dcloud.net:8722/R3dcloud/Mqtt.git", forgejo.GitUrl);
+        Assert.Equal("mosimo/R3dMqtt", github.Repository);
+        Assert.Equal("git@github.com:mosimo/R3dMqtt.git", github.GitUrl);
+    }
 }
