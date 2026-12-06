@@ -55,7 +55,10 @@ jobs:
                 '{tag_name:$tag, name:$name, body:$body, draft:false, prerelease:($tag|contains("-"))}' \
               | curl -fsS -X POST -H "$AUTH" -H "Content-Type: application/json" -d @- "$API/releases" | jq -r .id)
           fi
+          # Skip a package that is already attached (a re-run of this job would attach it a second time).
+          HAVE=$(curl -fsS -H "$AUTH" "$API/releases/$ID" | jq -r '.assets[].name')
           for f in artifacts/*.nupkg; do
+            if grep -qxF "$(basename "$f")" <<<"$HAVE"; then echo "$(basename "$f") is already attached"; continue; fi
             curl -fsS -X POST -H "$AUTH" -F "attachment=@$f" "$API/releases/$ID/assets?name=$(basename "$f")" >/dev/null
           done
       # The apps restore R3d.Updater from this feed (nuget.config: https://git.r3dcloud.net/api/packages/R3dcloud/nuget/index.json).
