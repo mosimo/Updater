@@ -41,5 +41,5 @@ jobs:
           p=$(echo "$JWT" | cut -d. -f2 | tr '_-' '/+'); while [ $(( ${#p} % 4 )) -ne 0 ]; do p="$p="; done
           echo "$p" | base64 -d | jq 'del(.jti)'
           code=$(curl -sS -o resp.txt -w '%{http_code}' -H "Authorization: Bearer $JWT" "${GITHUB_SERVER_URL}/api/v1/user")
-          echo "GET /api/v1/user with it -> HTTP $code: $(head -c 300 resp.txt)"
+          echo "GET /api/v1/user with it -> HTTP $code:"; sed -E 's/eyJ[A-Za-z0-9._-]*/<token>/g' resp.txt | jq -r '.message // .' | head -c 4000
           exit 1
