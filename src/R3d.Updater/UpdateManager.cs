@@ -370,7 +370,8 @@ public sealed class UpdateManager : IDisposable
         if (_sources.TryGetValue(key, out var cached)) return cached;
         // GitHub keeps the folder name older versions used; other hosts get their own.
         var dir = host.Kind == ReleaseHostKind.GitHub ? "git" : "git-" + string.Concat(host.Name.Select(c => char.IsLetterOrDigit(c) ? c : '_'));
-        return _sources[key] = new GitReleaseSource(host.GitUrl, _options.AssetsBranch, Path.Combine(_paths.StateDirectory, dir), _options.Log);
+        return _sources[key] = new GitReleaseSource(host.GitUrl, _options.AssetsBranch, Path.Combine(_paths.StateDirectory, dir), _options.Log,
+            host.KnownHosts);
     }
 
     /// <summary>

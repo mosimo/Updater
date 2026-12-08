@@ -538,3 +538,111 @@ public class SshCommandTests
     [Fact] public void LinuxUsesSsh() =>
         Assert.Equal("ssh -o BatchMode=yes", GitReleaseSource.ChooseSshCommand(null, null, "", false, null, Exists));
 }
+
+/// <summary>Pinned SSH host keys (HIVE-3531): a new machine's first check must not need a manual "trust this host?".</summary>
+public class SshHostKeyTests
+{
+    private const string WinSsh = @"C:\Windows\System32\OpenSSH\ssh.exe";
+    private static bool Exists(string _) => true;
+
+    [Fact] public void R3dcloudForgejoGetsBuiltInKeys()
+    {
+        var o = new UpdaterOptions { Repository = "R3dcloud/TerminalClient" };
+        var host = ResolvedHost.From(ReleaseHost.Forgejo("https://git.r3dcloud.net", sshPort: 8722), o);
+        Assert.NotNull(host.KnownHosts);
+        Assert.Equal(ReleaseHost.R3dcloudSshHostKeys.Count, host.KnownHosts!.Count);
+        Assert.All(host.KnownHosts, l => Assert.StartsWith("[git.r3dcloud.net]:8722 ", l));
+        Assert.Contains(host.KnownHosts, l => l.Contains("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDIqt8FdM82BSAkZOD3B7HVJAW7rhuulGHdKV75gLbFB"));
+    }
+
+    [Fact] public void ExplicitHostObjectGetsBuiltInKeysToo()
+    {
+        var h = new ReleaseHost { Kind = ReleaseHostKind.Forgejo, Url = "https://git.r3dcloud.net", SshPort = 8722, Repository = "R3dcloud/TerminalClient" };
+        Assert.NotNull(ResolvedHost.From(h, new UpdaterOptions { Repository = "x/y" }).KnownHosts);
+    }
+
+    [Fact] public void OtherHostsGetNoKeys()
+    {
+        var o = new UpdaterOptions { Repository = "a/b" };
+        Assert.Null(ResolvedHost.From(ReleaseHost.Forgejo("https://git.example.com", sshPort: 8722), o).KnownHosts);
+        Assert.Null(ResolvedHost.From(ReleaseHost.Forgejo("https://git.r3dcloud.net"), o).KnownHosts); // port 22 is another server
+        Assert.Null(ResolvedHost.From(ReleaseHost.GitHub(), o).KnownHosts);
+    }
+
+    [Fact] public void OwnKeysAndOptOut()
+    {
+        var o = new UpdaterOptions { Repository = "a/b" };
+        var own = ResolvedHost.From(new ReleaseHost { Kind = ReleaseHostKind.Forgejo, Url = "https://git.example.com", SshHostKeys = ["ssh-ed25519 AAAAk", " ", "# note"] }, o);
+        Assert.Equal(["git.example.com ssh-ed25519 AAAAk"], own.KnownHosts!);
+        var off = new ReleaseHost { Kind = ReleaseHostKind.Forgejo, Url = "https://git.r3dcloud.net", SshPort = 8722, SshHostKeys = [] };
+        Assert.Null(ResolvedHost.From(off, o).KnownHosts);
+    }
+
+    [Theory]
+    [InlineData("ssh://git@git.r3dcloud.net:8722/R3dcloud/X.git", "git.r3dcloud.net", 8722)]
+    [InlineData("ssh://git@Git.Example.com/x/y.git", "git.example.com", 22)]
+    [InlineData("git@github.com:owner/repo.git", "github.com", 22)]
+    public void ParsesSshUrls(string url, string host, int port)
+    {
+        var ep = SshEndpoint.Parse(url);
+        Assert.NotNull(ep);
+        Assert.Equal(host, ep!.Host, ignoreCase: true);
+        Assert.Equal(port, ep.Port);
+    }
+
+    [Theory]
+    [InlineData("https://git.r3dcloud.net/R3dcloud/X.git")]
+    [InlineData("/tmp/repo")]
+    public void NonSshUrlsHaveNoEndpoint(string url) => Assert.Null(SshEndpoint.Parse(url));
+
+    [Fact] public void BuiltCommandTrustsPinnedFileNextToUsersKnownHosts() =>
+        Assert.Equal("ssh -o BatchMode=yes -o 'UserKnownHostsFile=~/.ssh/known_hosts ~/.ssh/known_hosts2 \"/home/u/.local/share/App/git-x.known_hosts\"'",
+            GitReleaseSource.ChooseSshCommand(null, null, null, false, null, Exists, () => "/home/u/.local/share/App/git-x.known_hosts"));
+
+    [Fact] public void WindowsPathIsQuotedForShAndSsh() =>
+        Assert.Equal("\"C:/Windows/System32/OpenSSH/ssh.exe\" -o BatchMode=yes -o 'UserKnownHostsFile=~/.ssh/known_hosts ~/.ssh/known_hosts2 \"C:/Users/Jo O'\\''Neil/AppData/Local/App/git-x.known_hosts\"'",
+            GitReleaseSource.ChooseSshCommand(null, null, null, true, WinSsh, Exists, () => @"C:\Users\Jo O'Neil\AppData\Local\App\git-x.known_hosts"));
+
+    [Fact] public void UsersOwnSshSettingsAreNotTouched()
+    {
+        var called = false;
+        string? Pin() { called = true; return "/p"; }
+        Assert.Null(GitReleaseSource.ChooseSshCommand("my-ssh", null, null, false, null, Exists, Pin));
+        Assert.Equal("ssh -i k -o BatchMode=yes", GitReleaseSource.ChooseSshCommand(null, null, "ssh -i k", false, null, Exists, Pin));
+        Assert.False(called);
+    }
+
+    [Fact] public void NoPinnedFileNoOption() =>
+        Assert.Equal("ssh -o BatchMode=yes", GitReleaseSource.ChooseSshCommand(null, null, null, false, null, Exists, () => null));
+
+    [Fact] public void NeverTrustsAnyFirstKey() =>
+        Assert.DoesNotContain("StrictHostKeyChecking", GitReleaseSource.ChooseSshCommand(null, null, null, true, WinSsh, Exists, () => "/p"));
+
+    [Fact] public void UnknownHostKeySaysWhatToDo()
+    {
+        var msg = GitReleaseSource.DescribeFailure("clone", "Host key verification failed.\nfatal: Could not read from remote repository.", 128,
+            "ssh://git@git.r3dcloud.net:8722/R3dcloud/X.git");
+        Assert.StartsWith("Unknown SSH host key for git.r3dcloud.net port 8722: run ssh -p 8722 git@git.r3dcloud.net once", msg);
+    }
+
+    [Fact] public void ChangedHostKeyIsNamed() =>
+        Assert.Contains("has changed", GitReleaseSource.DescribeFailure("clone",
+            "@@@ WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED! @@@\nHost key verification failed.", 128, "git@github.com:a/b.git"));
+
+    [Fact] public void OtherErrorsStayAsTheyWere() =>
+        Assert.Equal("git clone failed: Permission denied (publickey).",
+            GitReleaseSource.DescribeFailure("clone", "Permission denied (publickey).", 128, "git@github.com:a/b.git"));
+
+    [Fact] public void PinnedFileIsWrittenNextToTheCloneFolder()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "r3dupd-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var src = new GitReleaseSource("ssh://git@git.r3dcloud.net:8722/a/b.git", "release-assets", Path.Combine(dir, "git-x"), null, ["[h]:1 ssh-ed25519 AAAA"]);
+            Assert.Equal(Path.Combine(dir, "git-x.known_hosts"), src.WritePinnedKnownHosts());
+            Assert.Equal("[h]:1 ssh-ed25519 AAAA\n", File.ReadAllText(src.KnownHostsPath));
+            Assert.Null(new GitReleaseSource("git@github.com:a/b.git", "release-assets", Path.Combine(dir, "git-y"), null).WritePinnedKnownHosts());
+        }
+        finally { if (Directory.Exists(dir)) Directory.Delete(dir, true); }
+    }
+}

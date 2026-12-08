@@ -118,9 +118,11 @@ A `ReleaseHost` can also set its own `Repository`, `GitUrl`, `ApiBaseUrl` and `T
 ]
 ```
 
-Fields: `kind` (`forgejo` or `github`), `url`, `sshPort`, `repository`, `gitUrl`, `apiBaseUrl`, `token`. A broken file is reported as an update error instead of being ignored.
+Fields: `kind` (`forgejo` or `github`), `url`, `sshPort`, `repository`, `gitUrl`, `apiBaseUrl`, `token`, `sshHostKeys`. A broken file is reported as an update error instead of being ignored.
 
-**First SSH connection to a new host:** the updater runs git with `BatchMode=yes`, so it cannot answer "trust this host key?". Connect once by hand (`ssh -p 8722 git@git.r3dcloud.net`, or clone any repo from it) so the key is in `known_hosts`; until then the Forgejo git route fails and the next route or host is used.
+**First SSH connection to a new host (host keys):** the updater runs ssh with `BatchMode=yes`, so it cannot answer "trust this host key?". So it carries the server's host keys: `ReleaseHost.SshHostKeys` (`"ssh-ed25519 AAAA…"` lines, as `ssh-keyscan` prints them without the host name). Left null, R3dcloud's Forgejo (`git.r3dcloud.net` port 8722) gets the built-in `ReleaseHost.R3dcloudSshHostKeys`; other hosts get none; an empty list turns pinning off. The keys are written to `<state folder>/git-<host>.known_hosts`, and the ssh command the updater builds gets `-o 'UserKnownHostsFile=~/.ssh/known_hosts ~/.ssh/known_hosts2 "<that file>"'`: keys the user already trusts still count, and a key that doesn't match is still refused. A user's own `GIT_SSH_COMMAND`, `GIT_SSH` or `core.sshCommand` is left alone (no pinning then). The updater never uses `StrictHostKeyChecking=accept-new` or `no`, which would trust whatever key a first connection gets. If ssh still rejects the host, the error says so ("Unknown SSH host key for git.r3dcloud.net port 8722: run ssh -p 8722 git@git.r3dcloud.net once …", or "… has changed …") instead of git's "Permission denied".
+
+**If git.r3dcloud.net's SSH host key ever changes:** run `ssh-keyscan -p 8722 git.r3dcloud.net`, check each key's fingerprint (`ssh-keyscan -p 8722 git.r3dcloud.net | ssh-keygen -lf -`) against the server itself (`ssh-keygen -lf` on the host key `.pub` files that serve port 8722), replace the lines in `ReleaseHost.R3dcloudSshHostKeys` (`src/R3d.Updater/ReleaseHost.cs`, fingerprints in its comment), release the updater and bump the apps. Until an app has the new keys, its users get the "has changed" error and can accept the new key once by hand. Keep the server's host keys in a persistent volume so a rebuild doesn't regenerate them.
 
 ## Getting releases from a private repo: git over SSH (no token)
 
