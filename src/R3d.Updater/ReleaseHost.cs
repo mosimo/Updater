@@ -40,6 +40,33 @@ public sealed class ReleaseHost
     /// </summary>
     public string? Token { get; init; }
 
+    /// <summary>
+    /// The SSH server's host keys (<c>"ssh-ed25519 AAAA…"</c>, one per key type, as <c>ssh-keyscan</c> prints them without
+    /// the host name), so the git route trusts the server on a machine whose <c>known_hosts</c> doesn't know it yet: ssh runs
+    /// with BatchMode and can't ask "trust this host?". Null = the built-in keys for R3dcloud's Forgejo
+    /// (<see cref="R3dcloudSshHostKeys"/>, git.r3dcloud.net port 8722) when <see cref="GitUrl"/> points there, otherwise none.
+    /// An empty list turns pinning off. Used only when the updater builds the ssh command itself (not with the user's own
+    /// GIT_SSH_COMMAND, GIT_SSH or core.sshCommand).
+    /// </summary>
+    public IReadOnlyList<string>? SshHostKeys { get; init; }
+
+    /// <summary>Host name and SSH port of R3dcloud's Forgejo git service, whose keys are built in.</summary>
+    public const string R3dcloudSshHost = "git.r3dcloud.net";
+    public const int R3dcloudSshPort = 8722;
+
+    /// <summary>
+    /// Host keys of git.r3dcloud.net port 8722 (<c>ssh-keyscan -p 8722 git.r3dcloud.net</c>, checked against the server's
+    /// fingerprints, HIVE-3531). ED25519 SHA256:MDb+Dpi8n+L0sKvWFJu0+zh+0XBA+TgWlOh8By6tQRY,
+    /// ECDSA SHA256:XmkFr6eE5363ljWYCnSMMhx+KSXMg86DN7g2W5+piIY, RSA SHA256:nQ46QQTTHtTZW/xA+54iASEJtDa8o7ZpGJTEOkq5yPw.
+    /// If the server's keys ever change, update these (README, "Host keys").
+    /// </summary>
+    public static readonly IReadOnlyList<string> R3dcloudSshHostKeys =
+    [
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDIqt8FdM82BSAkZOD3B7HVJAW7rhuulGHdKV75gLbFB",
+        "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBJCRYGdwmmC3SRt56t+CLc82nAx0L40ba0ONsBi3pDEH46lLetp/euHZ88OIWMcojPKOUImrBrl8oFim4b/k8yY=",
+        "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABgQCNmxQnKNw0FGnHBTxO4bKtNV/SvOOV8ksHqsZfNPl3eizUd8OSUXNInspSFCmutr8vT5qh104YOTiIHxyaaWesCvfitol2s97k8quPQakCeNgC424M8QvIujlWGnn4kSVPrePdKHYmFYhS69FejZMMeGA0kewZiiNjTvswUCCJujURvwJZMd0Tc+xHCIZGIbawbMBwX/jyi9NDp1HsFjQEIt+o8lo8iZPeBEykPz1Sz61Zh4lySd/zLD1zH/D3FR/hsKe96j7o7Y1Xzu0Vp21G8i5N7fBMPoxMDd+JbpKlTuQaUP/fTw0B492htJmGsZiE4PC1LxYABh4ftu7gDQe7G4vpif56+A6I4+lmVLHaWTROmQv0fMkMtV00Y6N5FrCV67ESio1AvNCsZguDrRa/yllGQHbG5iE4T08eP3lM51ObL7texi3UhlEEyTKKaTCSeqTLJtbJOZxnjsI/zwwfH7GeOtZVTlocBxjzh+wbcaO1PKpLnaO8gyXowBKvNGU=",
+    ];
+
     /// <summary>github.com, using the options' <see cref="UpdaterOptions.Repository"/>, <see cref="UpdaterOptions.GitUrl"/> and <see cref="UpdaterOptions.Token"/>.</summary>
     public static ReleaseHost GitHub() => new() { Kind = ReleaseHostKind.GitHub };
 
@@ -79,18 +106,57 @@ public sealed class ReleaseHost
     }
 }
 
-/// <summary>A <see cref="ReleaseHost"/> with every default filled in.</summary>
-internal sealed record ResolvedHost(string Name, ReleaseHostKind Kind, string Repository, string ApiBaseUrl, string GitUrl, string? Token)
+/// <summary>A <see cref="ReleaseHost"/> with every default filled in. <paramref name="KnownHosts"/>: pinned <c>known_hosts</c> lines for the git URL's server.</summary>
+internal sealed record ResolvedHost(string Name, ReleaseHostKind Kind, string Repository, string ApiBaseUrl, string GitUrl, string? Token,
+    IReadOnlyList<string>? KnownHosts = null)
 {
     public static ResolvedHost From(ReleaseHost h, UpdaterOptions o)
     {
         var repo = h.Repository ?? o.Repository;
         if (h.Kind == ReleaseHostKind.GitHub)
-            return new("GitHub", h.Kind, repo, h.ApiBaseUrl ?? o.ApiBaseUrl, h.GitUrl ?? o.GitUrl ?? $"git@github.com:{repo}.git", h.Token ?? o.Token);
+        {
+            var ghGit = h.GitUrl ?? o.GitUrl ?? $"git@github.com:{repo}.git";
+            return new("GitHub", h.Kind, repo, h.ApiBaseUrl ?? o.ApiBaseUrl, ghGit, h.Token ?? o.Token, KnownHostsFor(ghGit, h.SshHostKeys));
+        }
 
         var web = h.Url ?? new Uri(new Uri(h.ApiBaseUrl!), "/").ToString();
         var uri = new Uri(web.EndsWith('/') ? web : web + "/");
         var git = h.GitUrl ?? (h.SshPort == 22 ? $"git@{uri.Host}:{repo}.git" : $"ssh://git@{uri.Host}:{h.SshPort}/{repo}.git");
-        return new(uri.Host, h.Kind, repo, h.ApiBaseUrl ?? new Uri(uri, "api/v1/").ToString(), git, h.Token);
+        return new(uri.Host, h.Kind, repo, h.ApiBaseUrl ?? new Uri(uri, "api/v1/").ToString(), git, h.Token, KnownHostsFor(git, h.SshHostKeys));
+    }
+
+    /// <summary>
+    /// <c>known_hosts</c> lines (<c>[host]:port keytype key</c>) pinning <paramref name="keys"/> for the git URL's server, or
+    /// the built-in R3dcloud keys when <paramref name="keys"/> is null and the URL points at git.r3dcloud.net:8722.
+    /// </summary>
+    internal static IReadOnlyList<string>? KnownHostsFor(string gitUrl, IReadOnlyList<string>? keys)
+    {
+        if (SshEndpoint.Parse(gitUrl) is not { } ep) return null;
+        keys ??= ep.Host.Equals(ReleaseHost.R3dcloudSshHost, StringComparison.OrdinalIgnoreCase) && ep.Port == ReleaseHost.R3dcloudSshPort
+            ? ReleaseHost.R3dcloudSshHostKeys : null;
+        var lines = keys?.Select(k => k.Trim()).Where(k => k.Length > 0 && !k.StartsWith('#')).Select(k => ep.KnownHostsPattern + " " + k).ToList();
+        return lines is { Count: > 0 } ? lines : null;
+    }
+}
+
+/// <summary>Host and port of an SSH git URL: <c>ssh://[user@]host[:port]/path</c> or scp-like <c>[user@]host:path</c>.</summary>
+internal sealed record SshEndpoint(string Host, int Port)
+{
+    /// <summary>How <c>known_hosts</c> names this server: <c>host</c> on port 22, <c>[host]:port</c> otherwise.</summary>
+    public string KnownHostsPattern => Port == 22 ? Host.ToLowerInvariant() : $"[{Host.ToLowerInvariant()}]:{Port}";
+
+    public static SshEndpoint? Parse(string gitUrl)
+    {
+        if (gitUrl.StartsWith("ssh://", StringComparison.OrdinalIgnoreCase))
+        {
+            if (!Uri.TryCreate(gitUrl, UriKind.Absolute, out var u) || string.IsNullOrEmpty(u.Host)) return null;
+            return new(u.Host, u.Port > 0 ? u.Port : 22);
+        }
+        if (gitUrl.Contains("://")) return null; // https:// etc.: no ssh
+        var colon = gitUrl.IndexOf(':');
+        if (colon <= 0) return null; // a local path
+        var host = gitUrl[..colon];
+        host = host[(host.LastIndexOf('@') + 1)..];
+        return host.Length == 0 || host.Contains('/') ? null : new(host, 22);
     }
 }

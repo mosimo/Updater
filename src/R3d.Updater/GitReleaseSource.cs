@@ -19,7 +19,8 @@ internal interface IReleaseSource
 /// package files. Uses the user's own git and SSH key, so no token is needed. Checking is cheap: a blobless shallow
 /// clone fetches only the manifest; a package is fetched only when it is downloaded.
 /// </summary>
-internal sealed class GitReleaseSource(string url, string branch, string workDir, Action<string>? log) : IReleaseSource
+internal sealed class GitReleaseSource(string url, string branch, string workDir, Action<string>? log,
+    IReadOnlyList<string>? knownHosts = null) : IReleaseSource
 {
     private static readonly TimeSpan MetadataTimeout = TimeSpan.FromSeconds(90);
     private static readonly TimeSpan DownloadTimeout = TimeSpan.FromMinutes(20);
@@ -57,9 +58,34 @@ internal sealed class GitReleaseSource(string url, string branch, string workDir
     {
         var configured = await ReadGitConfigAsync("core.sshCommand").ConfigureAwait(false);
         var command = ChooseSshCommand(Environment.GetEnvironmentVariable("GIT_SSH_COMMAND"), Environment.GetEnvironmentVariable("GIT_SSH"),
-            configured, OperatingSystem.IsWindows(), WindowsOpenSshPath(), File.Exists);
+            configured, OperatingSystem.IsWindows(), WindowsOpenSshPath(), File.Exists, WritePinnedKnownHosts);
         log?.Invoke(command is null ? "ssh: the user's own GIT_SSH_COMMAND / GIT_SSH" : "ssh: " + command);
         return command;
+    }
+
+    /// <summary>The pinned host keys' known_hosts file next to the clone folder (which is wiped before each check).</summary>
+    internal string KnownHostsPath => workDir.TrimEnd('/', '\\') + ".known_hosts";
+
+    /// <summary>Writes the pinned host keys to <see cref="KnownHostsPath"/>; returns its path, or null when there are none or it can't be written.</summary>
+    internal string? WritePinnedKnownHosts()
+    {
+        if (knownHosts is not { Count: > 0 }) return null;
+        var path = KnownHostsPath;
+        var text = string.Join("\n", knownHosts) + "\n";
+        try
+        {
+            if (!File.Exists(path) || File.ReadAllText(path) != text)
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+                File.WriteAllText(path, text);
+            }
+            return path;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            log?.Invoke($"ssh: could not write {path}: {ex.Message}");
+            return null;
+        }
     }
 
     private static string? WindowsOpenSshPath()
@@ -73,18 +99,33 @@ internal sealed class GitReleaseSource(string url, string branch, string workDir
     /// <c>core.sshCommand</c>, so it must never replace one: a set environment variable is left as it is, a configured
     /// sshCommand is kept (with <c>-o BatchMode=yes</c> added when it is plain ssh). On Windows with neither, git's bundled
     /// ssh can't reach the Windows OpenSSH agent pipe (Windows ssh-agent, 1Password, …), so the system OpenSSH that the
-    /// user's terminal runs is used when it is there.
+    /// user's terminal runs is used when it is there. Only a command built here also trusts the pinned host keys
+    /// (<paramref name="pinnedKnownHosts"/> gives their file, called only then), next to the user's own known_hosts.
     /// </summary>
     internal static string? ChooseSshCommand(string? envSshCommand, string? envSsh, string? configuredSshCommand,
-        bool isWindows, string? windowsOpenSsh, Func<string, bool> fileExists)
+        bool isWindows, string? windowsOpenSsh, Func<string, bool> fileExists, Func<string?>? pinnedKnownHosts = null)
     {
         const string batch = " -o BatchMode=yes";
         if (!string.IsNullOrEmpty(envSshCommand) || !string.IsNullOrEmpty(envSsh)) return null;
         if (!string.IsNullOrWhiteSpace(configuredSshCommand))
             return IsPlainSsh(configuredSshCommand) ? configuredSshCommand.Trim() + batch : null;
-        if (isWindows && windowsOpenSsh is not null && fileExists(windowsOpenSsh))
-            return "\"" + windowsOpenSsh.Replace('\\', '/') + "\"" + batch;
-        return "ssh" + batch;
+        var ssh = isWindows && windowsOpenSsh is not null && fileExists(windowsOpenSsh)
+            ? "\"" + windowsOpenSsh.Replace('\\', '/') + "\""
+            : "ssh";
+        return ssh + batch + KnownHostsOption(pinnedKnownHosts?.Invoke());
+    }
+
+    /// <summary>
+    /// <c> -o 'UserKnownHostsFile=~/.ssh/known_hosts ~/.ssh/known_hosts2 "&lt;file&gt;"'</c>: ssh's default files (so keys the user
+    /// already trusts still count, and a changed key is still refused) plus the pinned file. git runs GIT_SSH_COMMAND through
+    /// sh, hence the single quotes; ssh splits the value itself and expands <c>~</c>, hence the double quotes round the path.
+    /// Never StrictHostKeyChecking=no / accept-new: those would trust whatever key a first connection gets.
+    /// </summary>
+    internal static string KnownHostsOption(string? file)
+    {
+        if (string.IsNullOrEmpty(file) || file.Contains('"') || file.Contains('\n')) return "";
+        var value = "UserKnownHostsFile=~/.ssh/known_hosts ~/.ssh/known_hosts2 \"" + file.Replace('\\', '/') + "\"";
+        return " -o '" + value.Replace("'", "'\\''") + "'";
     }
 
     /// <summary>True when the command's program is OpenSSH's ssh (so it understands <c>-o</c>); plink, wrappers etc. are left alone.</summary>
@@ -185,9 +226,25 @@ internal sealed class GitReleaseSource(string url, string branch, string workDir
             var output = await stdout.ConfigureAwait(false);
             var error = (await stderr.ConfigureAwait(false)).Trim();
             if (process.ExitCode != 0)
-                throw new UpdateException($"git {args[0]} failed: {(error.Length > 0 ? error : "exit code " + process.ExitCode)}");
+                throw new UpdateException(DescribeFailure(args[0], error, process.ExitCode, url));
             return output;
         }
+    }
+
+    /// <summary>The error for a failed git command; ssh's host key failures get a message that says what to do.</summary>
+    internal static string DescribeFailure(string command, string stderr, int exitCode, string url)
+    {
+        var bare = $"git {command} failed: {(stderr.Length > 0 ? stderr : "exit code " + exitCode)}";
+        var ep = SshEndpoint.Parse(url);
+        var where = ep is null ? "the git server" : ep.Port == 22 ? ep.Host : $"{ep.Host} port {ep.Port}";
+        var connect = ep is null ? "ssh to it" : ep.Port == 22 ? $"ssh git@{ep.Host}" : $"ssh -p {ep.Port} git@{ep.Host}";
+        if (stderr.Contains("REMOTE HOST IDENTIFICATION HAS CHANGED", StringComparison.OrdinalIgnoreCase))
+            return $"The SSH host key of {where} has changed and doesn't match the one in known_hosts, so the update check was refused. "
+                + $"If the server's key really changed, remove the old entry (ssh-keygen -R \"{ep?.KnownHostsPattern ?? "host"}\") and run {connect} once, "
+                + $"or update the app if its built-in key for the server is out of date. ({bare})";
+        if (stderr.Contains("Host key verification failed", StringComparison.OrdinalIgnoreCase))
+            return $"Unknown SSH host key for {where}: run {connect} once and accept the key, then check again. ({bare})";
+        return bare;
     }
 
     private static async Task<string> CopyAsync(Stream from, Stream to, Action<long>? copied, CancellationToken ct)
