@@ -3,7 +3,7 @@
     <TargetFramework>net10.0</TargetFramework>
     <RootNamespace>R3d.Updater</RootNamespace>
     <AssemblyName>R3d.Updater</AssemblyName>
-    <Version>1.2.2</Version>
+    <Version>1.2.3</Version>
     <PackageId>R3d.Updater</PackageId>
     <Description>Self-updater for apps released on GitHub or Forgejo (private repos supported). Checks releases in the background, verifies and installs the update, restarts the app.</Description>
     <Authors>mosimo</Authors>
