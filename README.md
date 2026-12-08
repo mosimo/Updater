@@ -129,6 +129,7 @@ SSH access only covers git, not release downloads, so the release workflow also 
 - A check is a blobless shallow clone, so only `manifest.json` is fetched (a few KB).
 - The package is fetched only when an update is downloaded.
 - Nothing needs configuring beyond what `git clone git@github.com:owner/repo.git` (or the Forgejo SSH URL) already needs: git on PATH and an SSH key (or agent) with access to the repo. Key passphrases can't be prompted for, so use an agent.
+- Which ssh runs: the same one as the user's own `git`. An existing `GIT_SSH_COMMAND` / `GIT_SSH` is left alone; a `core.sshCommand` in the git config is kept (with `-o BatchMode=yes` added when it is plain `ssh`; other programs such as plink are left to git). On Windows with neither, the system OpenSSH (`%SystemRoot%\System32\OpenSSH\ssh.exe`) is used when it is installed, so the Windows OpenSSH agent (Windows `ssh-agent`, 1Password, …) answers just as in the user's terminal; git's bundled ssh can't reach that agent (before 1.2.2 it was always used, and the check failed with "Permission denied").
 
 Add the step from [docs/release-assets-step.yml](docs/release-assets-step.yml) to the end of the app's release workflow (it expects `dist/`, `notes.md` and `$TAG` as in the apps' existing workflows). It pushes to the server the workflow runs on, so the same step works in GitHub Actions and Forgejo Actions. When Forgejo push-mirrors the repo to GitHub, the branch reaches GitHub too, so apps that only know GitHub keep finding new releases over git.
 
