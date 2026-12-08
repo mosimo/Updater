@@ -51,6 +51,96 @@ internal sealed class GitReleaseSource(string url, string branch, string workDir
             done => progress?.Invoke(done, asset.Size)).ConfigureAwait(false);
     }
 
+    private Lazy<Task<string?>>? _sshCommand;
+
+    private async Task<string?> ResolveSshCommandAsync()
+    {
+        var configured = await ReadGitConfigAsync("core.sshCommand").ConfigureAwait(false);
+        var command = ChooseSshCommand(Environment.GetEnvironmentVariable("GIT_SSH_COMMAND"), Environment.GetEnvironmentVariable("GIT_SSH"),
+            configured, OperatingSystem.IsWindows(), WindowsOpenSshPath(), File.Exists);
+        log?.Invoke(command is null ? "ssh: the user's own GIT_SSH_COMMAND / GIT_SSH" : "ssh: " + command);
+        return command;
+    }
+
+    private static string? WindowsOpenSshPath()
+    {
+        var root = Environment.GetEnvironmentVariable("SystemRoot");
+        return string.IsNullOrEmpty(root) ? null : Path.Combine(root, "System32", "OpenSSH", "ssh.exe");
+    }
+
+    /// <summary>
+    /// The GIT_SSH_COMMAND to run git with, or null to leave git's own choice alone. GIT_SSH_COMMAND beats the user's
+    /// <c>core.sshCommand</c>, so it must never replace one: a set environment variable is left as it is, a configured
+    /// sshCommand is kept (with <c>-o BatchMode=yes</c> added when it is plain ssh). On Windows with neither, git's bundled
+    /// ssh can't reach the Windows OpenSSH agent pipe (Windows ssh-agent, 1Password, …), so the system OpenSSH that the
+    /// user's terminal runs is used when it is there.
+    /// </summary>
+    internal static string? ChooseSshCommand(string? envSshCommand, string? envSsh, string? configuredSshCommand,
+        bool isWindows, string? windowsOpenSsh, Func<string, bool> fileExists)
+    {
+        const string batch = " -o BatchMode=yes";
+        if (!string.IsNullOrEmpty(envSshCommand) || !string.IsNullOrEmpty(envSsh)) return null;
+        if (!string.IsNullOrWhiteSpace(configuredSshCommand))
+            return IsPlainSsh(configuredSshCommand) ? configuredSshCommand.Trim() + batch : null;
+        if (isWindows && windowsOpenSsh is not null && fileExists(windowsOpenSsh))
+            return "\"" + windowsOpenSsh.Replace('\\', '/') + "\"" + batch;
+        return "ssh" + batch;
+    }
+
+    /// <summary>True when the command's program is OpenSSH's ssh (so it understands <c>-o</c>); plink, wrappers etc. are left alone.</summary>
+    internal static bool IsPlainSsh(string command)
+    {
+        command = command.Trim();
+        string program;
+        if (command.Length > 0 && command[0] is '"' or '\'')
+        {
+            var end = command.IndexOf(command[0], 1);
+            program = end < 0 ? command[1..] : command[1..end];
+        }
+        else
+        {
+            var space = command.IndexOf(' ');
+            program = space < 0 ? command : command[..space];
+        }
+        var name = program.Replace('\\', '/');
+        name = name[(name.LastIndexOf('/') + 1)..];
+        return name.Equals("ssh", StringComparison.OrdinalIgnoreCase) || name.Equals("ssh.exe", StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>The value of a git config key as git sees it (system, global and, for a repo, local), or null when unset or git fails.</summary>
+    private static async Task<string?> ReadGitConfigAsync(string key)
+    {
+        var psi = new ProcessStartInfo("git")
+        {
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            StandardOutputEncoding = Encoding.UTF8,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+        };
+        psi.ArgumentList.Add("config");
+        psi.ArgumentList.Add("--get");
+        psi.ArgumentList.Add(key);
+        try
+        {
+            using var process = Process.Start(psi);
+            if (process is null) return null;
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            var stdout = process.StandardOutput.ReadToEndAsync(cts.Token);
+            var stderr = process.StandardError.ReadToEndAsync(cts.Token);
+            try { await process.WaitForExitAsync(cts.Token).ConfigureAwait(false); }
+            catch (OperationCanceledException)
+            {
+                try { process.Kill(entireProcessTree: true); } catch (InvalidOperationException) { }
+                return null;
+            }
+            var value = (await stdout.ConfigureAwait(false)).Trim();
+            await stderr.ConfigureAwait(false);
+            return process.ExitCode == 0 && value.Length > 0 ? value : null;
+        }
+        catch (Exception ex) when (ex is Win32Exception or InvalidOperationException or OperationCanceledException) { return null; }
+    }
+
     private async Task<string> GitAsync(IReadOnlyList<string> args, string? cwd, TimeSpan timeout, CancellationToken ct,
         Stream? stdoutTo = null, Action<long>? copied = null)
     {
@@ -67,8 +157,9 @@ internal sealed class GitReleaseSource(string url, string branch, string workDir
         foreach (var a in args) psi.ArgumentList.Add(a);
         psi.Environment["GIT_TERMINAL_PROMPT"] = "0"; // never wait for a password nobody can type
         // Never block on a passphrase prompt either; the user's ssh-agent / unencrypted key is used as for any git command.
-        if (Environment.GetEnvironmentVariable("GIT_SSH_COMMAND") is null && Environment.GetEnvironmentVariable("GIT_SSH") is null)
-            psi.Environment["GIT_SSH_COMMAND"] = "ssh -o BatchMode=yes";
+        _sshCommand ??= new Lazy<Task<string?>>(ResolveSshCommandAsync);
+        if (await _sshCommand.Value.ConfigureAwait(false) is { } sshCommand)
+            psi.Environment["GIT_SSH_COMMAND"] = sshCommand;
 
         log?.Invoke("git " + string.Join(' ', args.Select(a => a.Contains(url) ? "<repo>" : a)));
         Process process;

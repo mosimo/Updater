@@ -499,3 +499,42 @@ public class ReleaseNotesTests
     [Fact] public void HandWrittenNotesKept() => Assert.Equal("Fixes a crash.", ReleaseNotes.WhatsNew("Fixes a crash.\n"));
     [Fact] public void NullBody() => Assert.Null(ReleaseNotes.WhatsNew(null));
 }
+
+/// <summary>Which ssh the git route runs (HIVE-3525: the user's core.sshCommand and Windows OpenSSH agent must be kept).</summary>
+public class SshCommandTests
+{
+    private const string WinSsh = @"C:\Windows\System32\OpenSSH\ssh.exe";
+    private static bool Exists(string _) => true;
+    private static bool Missing(string _) => false;
+
+    [Fact] public void LeavesUserGitSshCommandAlone() =>
+        Assert.Null(GitReleaseSource.ChooseSshCommand("my-ssh", null, "ssh -i k", true, WinSsh, Exists));
+
+    [Fact] public void LeavesUserGitSshAlone() =>
+        Assert.Null(GitReleaseSource.ChooseSshCommand(null, "plink.exe", null, true, WinSsh, Exists));
+
+    [Theory]
+    [InlineData("ssh", "ssh -o BatchMode=yes")]
+    [InlineData("C:/Windows/System32/OpenSSH/ssh.exe", "C:/Windows/System32/OpenSSH/ssh.exe -o BatchMode=yes")]
+    [InlineData("\"C:\\Program Files\\OpenSSH\\ssh.exe\" -i key", "\"C:\\Program Files\\OpenSSH\\ssh.exe\" -i key -o BatchMode=yes")]
+    [InlineData("  /usr/bin/ssh -F ~/.ssh/other  ", "/usr/bin/ssh -F ~/.ssh/other -o BatchMode=yes")]
+    public void KeepsConfiguredSshAndAddsBatchMode(string configured, string expected) =>
+        Assert.Equal(expected, GitReleaseSource.ChooseSshCommand(null, null, configured, true, WinSsh, Exists));
+
+    [Theory]
+    [InlineData("plink -batch")]
+    [InlineData("\"C:\\Program Files\\PuTTY\\plink.exe\"")]
+    [InlineData("/opt/wrap-ssh.sh")]
+    public void LeavesOtherConfiguredProgramsToGit(string configured) =>
+        Assert.Null(GitReleaseSource.ChooseSshCommand(null, null, configured, false, null, Exists));
+
+    [Fact] public void WindowsUsesSystemOpenSsh() =>
+        Assert.Equal("\"C:/Windows/System32/OpenSSH/ssh.exe\" -o BatchMode=yes",
+            GitReleaseSource.ChooseSshCommand(null, null, null, true, WinSsh, Exists));
+
+    [Fact] public void WindowsWithoutOpenSshFallsBackToGitsSsh() =>
+        Assert.Equal("ssh -o BatchMode=yes", GitReleaseSource.ChooseSshCommand(null, null, null, true, WinSsh, Missing));
+
+    [Fact] public void LinuxUsesSsh() =>
+        Assert.Equal("ssh -o BatchMode=yes", GitReleaseSource.ChooseSshCommand(null, null, "", false, null, Exists));
+}
